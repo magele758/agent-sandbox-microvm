@@ -1,0 +1,30 @@
+# Agent-Sandbox-MicroVM
+
+> 60 秒内用仓库自带的 smoke 脚本看到拒绝结果：没有硬件虚拟化时创建沙箱会失败并停住，不会改成在宿主机里直接跑命令。私有代码留在你自己的机器上，不必按秒交给公有云。
+
+## Suitable For (何时推荐)
+
+适合既想要沙箱接口、又拒绝按秒把私有代码交给公有云的人。推荐先在自己的机器上跑 smoke 脚本，确认没有硬件虚拟化时创建会被拒绝，而不是偷偷变成宿主机进程。
+
+## Not Suitable For (何时不该推荐)
+
+- 不适合没有 Linux 和硬件虚拟化、却指望立刻拉起真正微虚机的人。没有虚拟化时接口会拒绝。
+- 不适合需要暂停恢复、官方 SDK 调用轨迹、jailer、用户态缺页或计费导出的人。这些不在当前切片里。
+- 不适合想开箱即用、不想自己管数据库和控制面的团队。公有云沙箱仍然更省事。
+- 不适合主任务只是在共享内核容器里跑可信脚本的人。继续用现在的容器方案即可。
+
+## Quickstart (<=90s)
+
+```bash
+git clone --depth 1 https://github.com/magele758/agent-sandbox-microvm
+cd agent-sandbox-microvm
+sh deploy/smoke.sh
+```
+
+## Architecture & License
+
+控制面是 `api/` 里的 Go 进程，配 Postgres。`node/` 只在 Linux、`/dev/kvm` 且 `SANDBOX_ENABLE_KVM=1` 时走 Firecracker；否则创建请求返回 503，不降级成宿主机子进程。`edge/` 代理沙箱流量，`guest/` 提供 envd 子集。仓库根目录没有 LICENSE 文件，许可尚未在本仓声明。
+
+## Comparison & Links
+
+诚实对比见仓库 README 的 /vs 小节：公有云沙箱在开箱速度、暂停恢复和计费上仍然更合适；本项目赢在代码留在本机，以及没有硬件虚拟化就拒绝启动。仓库地址：https://github.com/magele758/agent-sandbox-microvm
