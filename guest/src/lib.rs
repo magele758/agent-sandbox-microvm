@@ -228,6 +228,7 @@ async fn start(State(st): State<AppState>, Json(body): Json<StartReq>) -> Respon
             .into_response(),
         Ok(Err(StartError::Timeout)) => err(StatusCode::REQUEST_TIMEOUT, "timeout"),
         Ok(Err(StartError::Spawn(msg))) => err(StatusCode::BAD_REQUEST, &msg),
+        Ok(Err(StartError::InvalidArgument(msg))) => err(StatusCode::BAD_REQUEST, &msg),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "start failed"),
     }
 }
@@ -239,14 +240,31 @@ struct Done {
     exit_code: i32,
 }
 
+#[derive(Debug)]
 enum StartError {
     Timeout,
     Spawn(String),
+    InvalidArgument(String),
+}
+
+fn env_key_rejected(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    key == "ENVD_TOKEN"
+        || key.starts_with("PW1_")
+        || key.starts_with("AWS_")
+        || key.ends_with("_KEY")
+        || key.ends_with("_TOKEN")
+        || key.ends_with("_SECRET")
 }
 
 fn run_start(procs: Arc<Mutex<ProcTable>>, spec: ProcessSpec) -> Result<Done, StartError> {
+    if let Some(key) = spec.envs.keys().find(|k| env_key_rejected(k)) {
+        return Err(StartError::InvalidArgument(format!("InvalidArgument: {key}")));
+    }
     let mut command = Command::new(&spec.cmd);
     command.args(&spec.args);
+    command.env_clear();
+    command.env("PATH", "/usr/bin:/bin");
     for (k, v) in &spec.envs {
         command.env(k, v);
     }
@@ -607,5 +625,84 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn child_does_not_inherit_parent_envd_token() {
+        struct ClearParentToken;
+        impl Drop for ClearParentToken {
+            fn drop(&mut self) {
+                unsafe { std::env::remove_var("ENVD_TOKEN") }
+            }
+        }
+        unsafe { std::env::set_var("ENVD_TOKEN", "parent") };
+        let _clear = ClearParentToken;
+
+        let done = run_start(
+            Arc::new(Mutex::new(ProcTable::default())),
+            ProcessSpec {
+                cmd: "/bin/sh".into(),
+                args: vec!["-c".into(), "printf %s \"$ENVD_TOKEN\"".into()],
+                envs: HashMap::new(),
+            },
+        )
+        .expect("start");
+        assert!(!String::from_utf8_lossy(&done.stdout).contains("parent"));
+        assert!(done.stdout.is_empty());
+
+        let mut envs = HashMap::new();
+        envs.insert("A".into(), "b".into());
+        let done = run_start(
+            Arc::new(Mutex::new(ProcTable::default())),
+            ProcessSpec {
+                cmd: "/bin/sh".into(),
+                args: vec!["-c".into(), "printf %s \"$A\"".into()],
+                envs,
+            },
+        )
+        .expect("permitted env");
+        assert_eq!(done.stdout, b"b");
+
+        let mut envs = HashMap::new();
+        envs.insert("A".into(), "b".into());
+        let done = run_start(
+            Arc::new(Mutex::new(ProcTable::default())),
+            ProcessSpec {
+                cmd: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "printf %s \"$A\"; printf %s \"$ENVD_TOKEN\"".into(),
+                ],
+                envs,
+            },
+        )
+        .expect("token stays unset");
+        assert_eq!(done.stdout, b"b");
+        unsafe { std::env::remove_var("ENVD_TOKEN") };
+    }
+
+    #[tokio::test]
+    async fn rejects_sensitive_env_keys() {
+        for key in ["STRIPE_KEY", "AWS_SECRET_ACCESS_KEY", "ENVD_TOKEN", "stripe_key"] {
+            let body = format!(
+                r#"{{"process":{{"cmd":"/bin/echo","args":["hi"],"envs":{{"{key}":"x"}}}}}}"#
+            );
+            let res = app()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/process.Process/Start")
+                        .header("content-type", "application/json")
+                        .header("x-access-token", "secret")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{key}");
+            let v = body_json(res).await;
+            let message = v["message"].as_str().unwrap_or("");
+            assert!(message.contains("InvalidArgument"), "{key}: {message}");
+        }
     }
 }

@@ -115,7 +115,7 @@ async fn capacity(State(state): State<AppState>) -> Json<Capacity> {
         mem_mi_b: inner.mem_mib,
         committed_mem_mi_b: inner.sandboxes.committed_mem_mib(),
         running: inner.sandboxes.running_count(),
-        ready: kvm::kvm_device_present(),
+        ready: kvm::execution_allowed(),
     })
 }
 
@@ -192,7 +192,7 @@ async fn service_status(State(state): State<AppState>) -> Json<ServiceStatus> {
         mem_mi_b: inner.mem_mib,
         committed_mem_mi_b: inner.sandboxes.committed_mem_mib(),
         running: inner.sandboxes.running_count(),
-        ready: kvm_status.device_present,
+        ready: kvm_status.execution_allowed,
     };
     let sandboxes = inner
         .sandboxes
@@ -306,9 +306,7 @@ async fn create_sandbox(
         }
     };
 
-    // envVars / allowInternet: persist into guest via a small marker file on the
-    // per-sandbox rootfs is M1+; for M0 we stash on the running record and pass
-    // token through guestURL auth later. Keep values so they are not dropped.
+    // Guest file gets sandboxID + allowInternet only; secrets stay on the node.
     let _env_vars = body.env_vars.clone();
     let _allow_internet = body.allow_internet;
     let _token = body.envd_access_token.clone();
@@ -321,7 +319,8 @@ async fn create_sandbox(
         let tap = slot.tap.clone();
         let mac = slot.mac.clone();
         let ip = slot.ip;
-        move || boot::boot_sandbox(&id, &template, vcpu, mem, &tap, &mac, ip)
+        let allow_internet = body.allow_internet;
+        move || boot::boot_sandbox(&id, &template, vcpu, mem, &tap, &mac, ip, allow_internet)
     })
     .await
     .expect("boot task");
@@ -348,13 +347,14 @@ async fn create_sandbox(
                     })),
                 ));
             }
-            // Best-effort push of env vars into the guest (no-op if endpoint rejects).
+            // Best-effort push of non-secret init metadata (no-op if endpoint rejects).
             let _ = tokio::task::spawn_blocking({
                 let base = guest_url.clone();
+                let sandbox_id = body.sandbox_id.clone();
                 let env = _env_vars;
                 let allow = _allow_internet;
                 let token = _token;
-                move || push_guest_init(&base, &env, allow, &token)
+                move || push_guest_init(&base, &sandbox_id, &env, allow, &token)
             })
             .await;
             let mut inner = state.inner.lock().expect("state");
@@ -469,18 +469,28 @@ fn curl_get(url: &str) -> Result<String, String> {
     }
 }
 
+fn guest_init_payload(
+    sandbox_id: &str,
+    env_vars: &std::collections::BTreeMap<String, String>,
+    allow_internet: bool,
+    token: &str,
+) -> Value {
+    let _ = (env_vars, token);
+    json!({
+        "sandboxID": sandbox_id,
+        "allowInternet": allow_internet,
+    })
+}
+
 fn push_guest_init(
     guest_url: &str,
+    sandbox_id: &str,
     env_vars: &std::collections::BTreeMap<String, String>,
     allow_internet: bool,
     token: &str,
 ) {
     // Write a JSON blob into /workspace/.sandbox-init via filesystem API if available.
-    let payload = json!({
-        "envVars": env_vars,
-        "allowInternet": allow_internet,
-        "envdAccessToken": token,
-    });
+    let payload = guest_init_payload(sandbox_id, env_vars, allow_internet, token);
     let body = json!({
         "path": ".sandbox-init.json",
         "content": base64_encode(payload.to_string().as_bytes()),
@@ -581,6 +591,11 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    fn kvm_env_lock() -> &'static std::sync::Mutex<()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        &LOCK
+    }
+
     async fn body_json(resp: axum::response::Response) -> Value {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
@@ -656,11 +671,28 @@ mod tests {
         assert_eq!(json["kvm"], kvm::kvm_device_present());
     }
 
+    #[test]
+    fn guest_init_payload_omits_token_and_stripe_key() {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("STRIPE_KEY".to_string(), "sk_live_secret".to_string());
+        env.insert("FOO".to_string(), "bar".to_string());
+        let payload = guest_init_payload("sbx_abc", &env, true, "super-token");
+        let text = payload.to_string();
+        assert!(!text.contains("envdAccessToken"));
+        assert!(!text.contains("STRIPE_KEY"));
+        assert!(!text.contains("sk_live_secret"));
+        assert!(!text.contains("super-token"));
+        assert!(!text.contains("envVars"));
+        assert_eq!(payload["sandboxID"], "sbx_abc");
+        assert_eq!(payload["allowInternet"], true);
+    }
+
     #[tokio::test]
     async fn create_without_kvm_is_503_and_does_not_commit_memory() {
+        let _guard = kvm_env_lock().lock().expect("kvm env lock");
         // Clear the enable flag for this test so presence of /dev/kvm does not fail the suite.
         let prev = std::env::var_os("SANDBOX_ENABLE_KVM");
-        std::env::remove_var("SANDBOX_ENABLE_KVM");
+        unsafe { std::env::remove_var("SANDBOX_ENABLE_KVM") };
         assert!(
             !kvm::execution_allowed(),
             "gate must refuse create when SANDBOX_ENABLE_KVM is unset"
@@ -690,8 +722,33 @@ mod tests {
         let inner = state.inner.lock().unwrap();
         assert_eq!(inner.slots.free_count(), crate::slots::GUEST_SLOTS);
         match prev {
-            Some(v) => std::env::set_var("SANDBOX_ENABLE_KVM", v),
-            None => std::env::remove_var("SANDBOX_ENABLE_KVM"),
+            Some(v) => unsafe { std::env::set_var("SANDBOX_ENABLE_KVM", v) },
+            None => unsafe { std::env::remove_var("SANDBOX_ENABLE_KVM") },
+        }
+    }
+
+    #[tokio::test]
+    async fn capacity_ready_false_when_kvm_gate_closed() {
+        let _guard = kvm_env_lock().lock().expect("kvm env lock");
+        let prev = std::env::var_os("SANDBOX_ENABLE_KVM");
+        unsafe { std::env::remove_var("SANDBOX_ENABLE_KVM") };
+        let app = router();
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/capacity")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json = body_json(resp).await;
+        assert_eq!(json["ready"], false);
+        assert!(!kvm::execution_allowed());
+        match prev {
+            Some(v) => unsafe { std::env::set_var("SANDBOX_ENABLE_KVM", v) },
+            None => unsafe { std::env::remove_var("SANDBOX_ENABLE_KVM") },
         }
     }
 

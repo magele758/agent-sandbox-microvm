@@ -70,18 +70,28 @@ pub fn boot_sandbox(
     tap_name: &str,
     guest_mac: &str,
     guest_ip: Ipv4Addr,
+    allow_internet: bool,
 ) -> Result<BootedVm, BootError> {
     if !kvm::execution_allowed() {
         return Err(BootError::KvmUnavailable);
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (sandbox_id, template_id, vcpu, mem_mib, tap_name, guest_mac, guest_ip);
+        let _ = (sandbox_id, template_id, vcpu, mem_mib, tap_name, guest_mac, guest_ip, allow_internet);
         return Err(BootError::KvmUnavailable);
     }
     #[cfg(target_os = "linux")]
     {
-        linux_boot(sandbox_id, template_id, vcpu, mem_mib, tap_name, guest_mac, guest_ip)
+        linux_boot(
+            sandbox_id,
+            template_id,
+            vcpu,
+            mem_mib,
+            tap_name,
+            guest_mac,
+            guest_ip,
+            allow_internet,
+        )
     }
 }
 
@@ -94,13 +104,14 @@ fn linux_boot(
     tap_name: &str,
     guest_mac: &str,
     guest_ip: Ipv4Addr,
+    allow_internet: bool,
 ) -> Result<BootedVm, BootError> {
     let artifacts = BootArtifacts::from_env()?;
     let jail_id = jailer_id(sandbox_id);
     std::fs::create_dir_all(&artifacts.chroot_base).map_err(|e| BootError::Stage(e.to_string()))?;
     let tmpl = template::resolve(template_id);
     ensure_image_cache(&artifacts, &tmpl)?;
-    create_tap(&artifacts, tap_name)?;
+    create_tap(&artifacts, tap_name, sandbox_id, allow_internet)?;
 
     let uid = std::env::var("SANDBOX_JAILER_UID")
         .ok()
@@ -273,7 +284,12 @@ fn copy_best(src: &Path, dst: &Path) -> Result<(), BootError> {
 }
 
 #[cfg(target_os = "linux")]
-fn create_tap(artifacts: &BootArtifacts, tap_name: &str) -> Result<(), BootError> {
+fn create_tap(
+    artifacts: &BootArtifacts,
+    tap_name: &str,
+    sandbox_id: &str,
+    allow_internet: bool,
+) -> Result<(), BootError> {
     let script = format!(
         "/usr/sbin/ip link del {tap} 2>/dev/null || true; \
          /usr/sbin/ip tuntap add dev {tap} mode tap; \
@@ -282,22 +298,78 @@ fn create_tap(artifacts: &BootArtifacts, tap_name: &str) -> Result<(), BootError
          /usr/sbin/ip link set {tap} up",
         tap = tap_name
     );
-    run_priv(artifacts, &["/bin/bash", "-c", &script]).map_err(BootError::Tap)
+    run_priv(artifacts, &["/bin/bash", "-c", &script]).map_err(BootError::Tap)?;
+    let nft = build_tap_nft_rules(tap_name, sandbox_id, allow_internet);
+    if let Err(err) = run_priv(artifacts, &["/bin/bash", "-c", &nft]) {
+        destroy_tap(artifacts, tap_name);
+        return Err(BootError::Tap(err));
+    }
+    Ok(())
+}
+
+fn nft_ident(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    if out.is_empty() {
+        out = "slot".to_string();
+    }
+    out
+}
+
+pub fn nft_table_name(tap_name: &str) -> String {
+    format!("sbx_{}", nft_ident(tap_name))
+}
+
+/// nft script installed after `ip link set up`.
+/// Always drops forwarded traffic from this tap to link-local/metadata ranges.
+/// When allow_internet is false, also drops all other forwarded egress from this tap.
+pub fn build_tap_nft_rules(tap_name: &str, sandbox_id: &str, allow_internet: bool) -> String {
+    let table = nft_table_name(tap_name);
+    let tap = nft_ident(tap_name);
+    let sid = nft_ident(sandbox_id);
+    let mut script = format!(
+        "nft delete table inet {table} 2>/dev/null || true\n\
+         nft add table inet {table}\n\
+         nft add chain inet {table} forward '{{ type filter hook forward priority 0; policy accept; }}'\n\
+         nft add rule inet {table} forward iifname \"{tap}\" ip daddr 169.254.169.254/32 drop comment \"{sid}\"\n\
+         nft add rule inet {table} forward iifname \"{tap}\" ip daddr 169.254.0.0/16 drop comment \"{sid}\"\n\
+         nft add rule inet {table} forward iifname \"{tap}\" ip6 daddr fe80::/10 drop comment \"{sid}\"\n"
+    );
+    if !allow_internet {
+        script.push_str(&format!(
+            "nft add rule inet {table} forward iifname \"{tap}\" drop comment \"deny-all-egress\"\n"
+        ));
+    }
+    script
+}
+
+pub fn build_tap_nft_teardown(tap_name: &str) -> String {
+    let table = nft_table_name(tap_name);
+    format!("nft delete table inet {table}\n")
 }
 
 pub fn destroy_tap_name(tap_name: &str) {
-    if let Ok(artifacts) = BootArtifacts::from_env() {
-        destroy_tap(&artifacts, tap_name);
-    } else {
-        let _ = Command::new("ip")
-            .args(["link", "del", tap_name])
-            .status();
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(artifacts) = BootArtifacts::from_env() {
+            destroy_tap(&artifacts, tap_name);
+            return;
+        }
     }
+    let _ = Command::new("ip")
+        .args(["link", "del", tap_name])
+        .status();
 }
 
 #[cfg(target_os = "linux")]
 fn destroy_tap(artifacts: &BootArtifacts, tap_name: &str) {
-    let script = format!("/usr/sbin/ip link del {tap} 2>/dev/null || true", tap = tap_name);
+    let script = format!(
+        "{teardown}/usr/sbin/ip link del {tap} 2>/dev/null || true",
+        teardown = build_tap_nft_teardown(tap_name),
+        tap = tap_name
+    );
     let _ = run_priv(artifacts, &["/bin/bash", "-c", &script]);
 }
 
@@ -306,6 +378,7 @@ pub fn cleanup_jail(chroot_base: &Path, jail_id: &str) {
     let _ = Command::new("rm").args(["-rf"]).arg(&path).status();
     // If permission denied inside root-owned bits, try priv helper.
     if path.exists() {
+        #[cfg(target_os = "linux")]
         if let Ok(artifacts) = BootArtifacts::from_env() {
             let script = format!("rm -rf '{}'", path.display());
             let _ = run_priv(&artifacts, &["/bin/bash", "-c", &script]);
@@ -526,5 +599,52 @@ mod jail_pattern_tests {
         let cmdline = b"/firecracker\0--id\0sbxxprobe1\0--api-sock";
         assert!(cmdline_matches_jail(cmdline, "sbxxprobe1"));
         assert!(!cmdline_matches_jail(cmdline, "other"));
+    }
+}
+
+#[cfg(test)]
+mod nft_rules_tests {
+    use super::{build_tap_nft_rules, build_tap_nft_teardown, nft_table_name};
+
+    #[test]
+    fn nft_rules_drop_metadata_always_and_egress_only_when_closed() {
+        let closed = build_tap_nft_rules("tap3", "sbx_abc", false);
+        assert!(closed.contains("169.254.169.254"));
+        assert!(closed.contains("169.254.0.0/16"));
+        assert!(closed.contains("fe80::/10"));
+        assert!(closed.contains("drop"));
+        assert!(closed.contains("deny-all-egress"));
+
+        let open = build_tap_nft_rules("tap3", "sbx_abc", true);
+        assert!(open.contains("169.254.169.254"));
+        assert!(open.contains("169.254.0.0/16"));
+        assert!(open.contains("fe80::/10"));
+        assert!(open.contains("drop"));
+        assert!(!open.contains("deny-all-egress"));
+
+        for line in open.lines() {
+            if line.contains("add rule") && line.contains("drop") {
+                assert!(line.contains("daddr"), "{line}");
+            }
+        }
+        assert!(closed.lines().any(|line| {
+            line.contains("add rule") && line.contains("drop") && !line.contains("daddr")
+        }));
+    }
+
+    #[test]
+    fn nft_teardown_contains_slot_handle() {
+        let teardown = build_tap_nft_teardown("tap3");
+        let handle = nft_table_name("tap3");
+        assert_eq!(handle, "sbx_tap3");
+        assert!(teardown.contains(&handle));
+        assert!(teardown.contains("delete"));
+    }
+
+    #[test]
+    fn nft_ident_strips_shell_metacharacters() {
+        let script = build_tap_nft_rules("tap0;rm", "sbx$(id)", false);
+        assert!(!script.contains(";rm"));
+        assert!(!script.contains("$("));
     }
 }
